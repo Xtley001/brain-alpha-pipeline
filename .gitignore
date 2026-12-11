@@ -1,73 +1,23 @@
-# Environment / secrets
+# Secrets
 .env
 .env.*
 !.env.example
 
+# Factory state (persisted via Actions cache, never git)
+state/
+*.db
+
 # Python
 __pycache__/
 *.pyc
-*.pyo
-*.egg-info/
-dist/
-build/
-*.whl
 .pytest_cache/
-.mypy_cache/
-*.log
-
-# Virtual environments
 venv/
 .venv/
-env/
 
-# OS / editor
-.DS_Store
+# Editors / OS
 .vscode/
 .idea/
+.DS_Store
 
-# Data and Alpha Exports
-*.csv
-*.jsonl
-*.zip
-*.tar.gz
-*.db
-alphas.db
-exported_alphas/
-all_generated_alphas.csv
-legacy_alphas_backup.zip
-alphas_master_portfolio.*
-ALPHAS_MASTER_DOSSIER.md
-alphas_export_*
-# Options Pipeline Data — all local data files excluded; source of truth is Neon DB
-/data/
-!data/ref_pnls_cache.json
-brain_options/data/*.csv
-brain_options/data/*.json
-!brain_options/data/ref_pnls_cache.json
-brain_options/data/*.jsonl
-brain_options/data/pnl_series/
-/brain_libraries/brain_store/data/
-
-# Scratch and temporary scripts
-scratch/
-
-# Planning / audit documents — never commit these
-fix.md
-build.md
-update.md
-walkthrough.md
-implementation_plan.md
-task.md
-docs/system_audit_*.md
-docs/*_plan.md
-
-# Research books and PDFs (heavy binaries)
+# Research material lives outside the repo
 *.pdf
-*.epub
-*.mobi
-docs/research/*.pdf
-docs/research/
-
-# Articles & Marketing (Draft Medium publications)
-articles/
-docs/articles/

@@ -1,0 +1,73 @@
+name: factory
+
+# One job at a time: BRAIN caps concurrent simulations per account, so a
+# single runner with FACTORY_CONCURRENCY slots is the fastest safe setup.
+# Runs ~5.5h every 6h => near-continuous mining.
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "mine | harvest | submit | catalog"
+        default: "mine"
+      minutes:
+        description: "Mining minutes"
+        default: "320"
+
+concurrency:
+  group: factory
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      BRAIN_USERNAME: ${{ secrets.BRAIN_USERNAME }}
+      BRAIN_PASSWORD: ${{ secrets.BRAIN_PASSWORD }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      # Repo variables (Settings > Secrets and variables > Actions > Variables)
+      AUTO_SUBMIT: ${{ vars.AUTO_SUBMIT }}                       # "true" to really submit
+      FACTORY_SUBMITS_PER_DAY: ${{ vars.FACTORY_SUBMITS_PER_DAY }}
+      FACTORY_CONCURRENCY: ${{ vars.FACTORY_CONCURRENCY }}
+      FACTORY_DATASETS: ${{ vars.FACTORY_DATASETS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: factory-state-${{ github.run_id }}
+          restore-keys: factory-state-
+
+      - name: Run
+        run: |
+          MODE="${{ github.event.inputs.mode || 'mine' }}"
+          case "$MODE" in
+            mine)    python -m factory mine --minutes "${{ github.event.inputs.minutes || '320' }}" --submit ;;
+            submit)  if [ "$AUTO_SUBMIT" = "true" ]; then python -m factory submit --live; else python -m factory submit; fi ;;
+            *)       python -m factory "$MODE" ;;
+          esac
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: factory-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: factory-state
+          path: state
+          retention-days: 14

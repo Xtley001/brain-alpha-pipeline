@@ -1,0 +1,241 @@
+import json
+from collections import deque
+
+import pytest
+
+from factory.brain import API, Brain, Settings, SimResult, checks_verdict
+from factory.config import Config
+from factory.miner import Miner
+from factory.recipes import Recipe, first_order, is_candidate, neighbors, score
+from factory.store import Store
+from factory.submitter import diversified, submit
+
+
+# --------------------------------------------------------------- fake HTTP
+class Resp:
+    def __init__(self, status=200, body=None, headers=None):
+        self.status_code = status
+        self.headers = headers or {}
+        self._body = body
+        self.text = "" if body is None else (body if isinstance(body, str) else json.dumps(body))
+
+    def json(self):
+        return json.loads(self.text)
+
+
+class FakeSession:
+    """Routes (method, url-suffix) to a queue of responses."""
+
+    def __init__(self, routes):
+        self.routes = {k: deque(v) for k, v in routes.items()}
+        self.calls = []
+
+    def _next(self, method, url):
+        self.calls.append((method, url))
+        for (m, suffix), q in self.routes.items():
+            if m == method and url.endswith(suffix) and q:
+                return q.popleft() if len(q) > 1 else q[0]
+        raise AssertionError(f"unrouted {method} {url}")
+
+    def post(self, url, **kw):
+        return self._next("POST", url)
+
+    def request(self, method, url, **kw):
+        return self._next(method, url)
+
+
+def brain_with(routes):
+    routes.setdefault(("POST", "/authentication"), [Resp(201, {})])
+    b = Brain("u", "p", session=FakeSession(routes), sleep=lambda s: None)
+    b.login(force=True)
+    return b
+
+
+ALPHA = {"id": "A1", "status": "UNSUBMITTED",
+         "is": {"sharpe": 1.6, "fitness": 1.2, "turnover": 0.1, "returns": 0.08, "margin": 0.001,
+                "checks": [{"name": "LOW_SHARPE", "result": "PASS"}]}}
+
+
+def test_simulate_polls_retry_after_then_fetches_alpha():
+    b = brain_with({
+        ("POST", "/simulations"): [Resp(201, "", {"Location": f"{API}/simulations/S1"})],
+        ("GET", "/simulations/S1"): [Resp(200, "", {"Retry-After": "2"}),
+                                     Resp(200, {"status": "COMPLETE", "alpha": "A1"})],
+        ("GET", "/alphas/A1"): [Resp(200, ALPHA)],
+    })
+    res = b.simulate("rank(close)", Settings())
+    assert res.ok and res.alpha_id == "A1" and res.sharpe == 1.6 and not res.failed_checks
+
+
+def test_simulate_reports_errors_and_concurrency_limit():
+    b = brain_with({
+        ("POST", "/simulations"): [Resp(429, "CONCURRENT_SIMULATION_LIMIT_EXCEEDED"),
+                                   Resp(201, "", {"Location": f"{API}/simulations/S2"})],
+        ("GET", "/simulations/S2"): [Resp(200, {"status": "ERROR", "message": "Attempted to use unknown variable"})],
+    })
+    res = b.simulate("rank(nope)", Settings())
+    assert not res.ok and "unknown variable" in res.error
+
+
+def test_relogin_on_401():
+    b = brain_with({
+        ("GET", "/alphas/A1"): [Resp(401, "expired"), Resp(200, ALPHA)],
+    })
+    b._authed_at -= 120  # session is 2 min old: past the 60s re-login guard
+    assert b.get_alpha("A1")["id"] == "A1"
+    assert sum(1 for m, u in b.s.calls if u.endswith("/authentication")) == 2
+
+
+def test_check_waits_for_pending():
+    b = brain_with({("GET", "/alphas/A1/check"): [
+        Resp(200, {"is": {"checks": [{"name": "SELF_CORRELATION", "result": "PENDING"}]}}),
+        Resp(200, {"is": {"checks": [{"name": "SELF_CORRELATION", "result": "PASS"}]}}),
+    ]})
+    passed, failures, pending = checks_verdict(b.check("A1"))
+    assert passed and not failures and not pending
+
+
+def test_checks_verdict():
+    assert checks_verdict([])[0] is False
+    assert checks_verdict([{"name": "X", "result": "WARNING"}])[0] is True
+    assert checks_verdict([{"name": "SELF_CORRELATION", "result": "FAIL"}])[1] == ["SELF_CORRELATION"]
+
+
+# ----------------------------------------------------------------- recipes
+def test_first_order_shapes():
+    fund = first_order("assets", "fundamental6", "MATRIX", "Fundamental")
+    assert {r.template for r in fund} == {"xs_level", "ts_level", "surprise", "per_cap"}
+    assert all("ts_backfill(assets, 120)" in r.expression for r in fund)
+    opt = first_order("iv30", "option8", "MATRIX", "Option")
+    assert "reversal" in {r.template for r in opt}
+    assert all("ts_backfill" not in r.expression for r in opt)
+    vec = first_order("news_x", "news12", "VECTOR", "News")
+    assert all("vec_avg(news_x)" in r.expression for r in vec)
+
+
+def test_negative_signal_is_flipped():
+    r = first_order("f", "d", "MATRIX", "Model")[0]
+    flipped = neighbors(r, SimResult(alpha_id="x", sharpe=-1.5, fitness=-1.1, turnover=0.1))
+    assert len(flipped) == 1 and flipped[0].sign == -1
+    assert flipped[0].expression.startswith("-(")
+
+
+def test_neighbors_use_decay_for_high_turnover():
+    r = first_order("f", "d", "MATRIX", "Model")[0]
+    ns = neighbors(r, SimResult(alpha_id="x", sharpe=1.1, fitness=0.6, turnover=0.5))
+    assert ns[0].decay == 10 and any(n.wrap == "size" for n in ns)
+    assert any(n.universe == "TOP1000" for n in ns)
+
+
+def test_score_and_candidate():
+    good = SimResult(alpha_id="a", sharpe=1.5, fitness=1.1, turnover=0.1)
+    assert score(good) >= 1 and is_candidate(good)
+    assert not is_candidate(SimResult(alpha_id="a", sharpe=1.5, fitness=1.1, turnover=0.1,
+                                      checks=[{"name": "CONCENTRATED_WEIGHT", "result": "FAIL"}]))
+    assert score(SimResult(error="boom")) == 0
+
+
+# ------------------------------------------------------- miner end-to-end
+class FakeBrain:
+    """Signal strength depends on the field; settings change it like real life (roughly)."""
+
+    def __init__(self, correlated=()):
+        self.n = 0
+        self.correlated = set(correlated)
+        self.exprs = {}
+
+    def simulate(self, expr, settings):
+        self.n += 1
+        aid = f"A{self.n}"
+        self.exprs[aid] = expr
+        neg = expr.startswith("-(") or expr.startswith("group_neutralize(-(")
+        if "strong" in expr:
+            s, f = (-1.5, -1.2)          # strong but inverted
+        elif "weak" in expr:
+            s, f = (1.1, 0.7)            # needs decay to pass
+            if settings.decay >= 10:
+                s, f = (1.35, 1.05)
+        elif "broken" in expr:
+            return SimResult(error="unknown variable")
+        else:
+            s, f = (0.2, 0.1)
+        if neg:
+            s, f = -s, -f
+        return SimResult(alpha_id=aid, sharpe=s, fitness=f, turnover=0.4 if "weak" in expr else 0.1)
+
+    def check(self, aid):
+        corr = any(c in self.exprs[aid] for c in self.correlated)
+        return [{"name": "SELF_CORRELATION", "result": "FAIL" if corr else "PASS"}]
+
+    def set_properties(self, *a, **k):
+        pass
+
+
+def seeded_store():
+    st = Store(":memory:")
+    st.upsert_dataset({"id": "ds1", "category": "Model", "value_score": 5})
+    st.upsert_dataset({"id": "ds2", "category": "Model", "value_score": 1})
+    for fid, ds in [("strong_f", "ds1"), ("weak_f", "ds2"), ("noise_f", "ds1"), ("broken_f", "ds2")]:
+        st.upsert_field({"id": fid, "dataset": ds, "category": "Model", "type": "MATRIX",
+                         "coverage": 0.9, "alpha_count": 1, "priority": 1.0})
+    st.commit()
+    return st
+
+
+def test_miner_finds_flipped_and_refined_alphas():
+    st, fb = seeded_store(), FakeBrain()
+    cfg = Config(concurrency=2, field_budget=14)
+    stats = Miner(cfg, fb, st).run(minutes=1)
+    ready = {a["field"] for a in st.alphas("ready")}
+    assert ready == {"strong_f", "weak_f"}
+    assert st.field("strong_f")["state"] == "won"
+    # once a field wins we stop spending on it
+    assert st.field("noise_f")["sims"] <= cfg.field_budget
+    assert stats["ready"] == 2 and stats["errors"] >= 1
+    # rerun is idempotent: nothing new to simulate for won fields
+    before = fb.n
+    Miner(cfg, fb, st).run(minutes=1)
+    assert all("strong_f" not in fb.exprs[f"A{i}"] for i in range(before + 1, fb.n + 1))
+
+
+def test_correlated_lineage_is_abandoned():
+    st, fb = seeded_store(), FakeBrain(correlated=["strong_f"])
+    Miner(Config(concurrency=1, field_budget=14), fb, st).run(minutes=1)
+    assert "strong_f" not in {a["field"] for a in st.alphas("ready")}
+    assert any(a["field"] == "strong_f" for a in st.alphas("rejected"))
+
+
+def test_broken_dataset_gets_disabled():
+    st = Store(":memory:")
+    st.upsert_dataset({"id": "nope", "category": "Model"})
+    for i in range(10):
+        st.upsert_field({"id": f"broken_{i}", "dataset": "nope", "category": "Model", "type": "MATRIX",
+                         "coverage": 1, "alpha_count": 0, "priority": 1})
+    st.commit()
+    fb = FakeBrain()
+    Miner(Config(concurrency=1), fb, st).run(minutes=1)
+    assert st.q("SELECT disabled FROM datasets WHERE id='nope'")[0]["disabled"] == 1
+    assert fb.n < 40  # stopped well before sweeping every field
+
+
+# --------------------------------------------------------------- submitter
+def test_diversified_round_robin():
+    rows = [{"dataset": d, "i": i} for i, d in enumerate("aaab")]
+    assert [r["dataset"] for r in diversified(rows)] == ["a", "b", "a", "a"]
+
+
+def test_submit_dry_run_respects_quota(monkeypatch):
+    st = Store(":memory:")
+    for i in range(4):
+        st.add_alpha(f"R{i}", "ready", dataset="d", expr="x", sharpe=1.5, fitness=1.1)
+
+    class B:
+        submitted = []
+        def check(self, aid): return [{"name": "SELF_CORRELATION", "result": "PASS"}]
+        def submit(self, aid): self.submitted.append(aid); return True, "ACTIVE"
+        def my_alphas(self, *a, **k): return iter([])
+
+    b = B()
+    assert submit(b, st, Config(submits_per_day=2), dry_run=True) == 2 and not b.submitted
+    assert submit(b, st, Config(submits_per_day=2), dry_run=False) == 2
+    assert len(st.alphas("submitted")) == 2
