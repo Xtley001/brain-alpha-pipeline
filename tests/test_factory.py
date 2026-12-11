@@ -234,6 +234,8 @@ def test_submit_dry_run_respects_quota(monkeypatch):
         def check(self, aid): return [{"name": "SELF_CORRELATION", "result": "PASS"}]
         def submit(self, aid): self.submitted.append(aid); return True, "ACTIVE"
         def my_alphas(self, *a, **k): return iter([])
+        def get_alpha(self, aid): return {"id": aid, "is": {"sharpe": 1.5, "fitness": 1.1, "turnover": 0.1,
+                                                           "longCount": 900, "shortCount": 880}}
 
     b = B()
     assert submit(b, st, Config(submits_per_day=2), dry_run=True) == 2 and not b.submitted
@@ -248,3 +250,34 @@ def test_late_sibling_of_won_field_is_not_checked():
     r = first_order("strong_f", "ds1", "MATRIX", "Model")[1]
     late = SimResult(alpha_id="late", sharpe=1.6, fitness=1.2, turnover=0.1)
     assert m.on_sim(r, "k-late", late) is False
+
+
+def test_lopsided_book_is_not_a_candidate():
+    # 78366r1O in the first live run: 793 long vs 122 short
+    lopsided = SimResult(alpha_id="a", sharpe=1.34, fitness=1.81, turnover=0.03, long_count=793, short_count=122)
+    balanced = SimResult(alpha_id="b", sharpe=1.64, fitness=1.35, turnover=0.03, long_count=1568, short_count=1502)
+    assert not is_candidate(lopsided) and is_candidate(balanced)
+
+
+def test_submit_skips_lopsided_ready_alpha():
+    st = Store(":memory:")
+    st.add_alpha("BAD", "ready", dataset="pv13", expr="x", sharpe=1.34, fitness=1.81)
+
+    class B:
+        submitted = []
+        def get_alpha(self, aid): return {"id": aid, "is": {"sharpe": 1.34, "fitness": 1.81, "turnover": 0.03,
+                                                           "longCount": 793, "shortCount": 122}}
+        def check(self, aid): return [{"name": "SELF_CORRELATION", "result": "PASS"}]
+        def submit(self, aid): self.submitted.append(aid); return True, "ACTIVE"
+        def my_alphas(self, *a, **k): return iter([])
+
+    b = B()
+    assert submit(b, st, Config(submits_per_day=3), dry_run=False) == 0 and not b.submitted
+    assert st.alphas("rejected")[0]["detail"].startswith("QUALITY")
+
+
+def test_junk_fields_detected():
+    from factory.catalog import is_junk_field
+    assert is_junk_field("pv13_reveremap", "Mapping data")
+    assert is_junk_field("gvkey_id", "")
+    assert not is_junk_field("rel_num_all", "number of the companies whose product overlapped with the instrument")

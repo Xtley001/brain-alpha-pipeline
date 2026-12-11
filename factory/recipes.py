@@ -112,10 +112,14 @@ def score(res: SimResult) -> float:
     return round(s, 4)
 
 
+MIN_BOOK_BALANCE = 0.3  # e.g. 793 long vs 122 short (0.15) is a fluke-prone book
+
+
 def is_candidate(res: SimResult) -> bool:
     """Clean in-sample: worth running the (slow) full submission check."""
     return (res.ok and res.sharpe >= MIN_SHARPE and res.fitness >= MIN_FITNESS
-            and 0.01 <= res.turnover <= 0.7 and not res.failed_checks)
+            and 0.01 <= res.turnover <= 0.7 and not res.failed_checks
+            and res.book_balance >= MIN_BOOK_BALANCE)
 
 
 def neighbors(r: Recipe, res: SimResult) -> List[Recipe]:

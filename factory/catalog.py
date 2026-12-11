@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from typing import Any
 
 from .brain import Brain
@@ -16,6 +17,14 @@ def _name(x: Any) -> str:
     if isinstance(x, dict):
         return str(x.get("name") or x.get("id") or "")
     return str(x or "")
+
+
+_JUNK = re.compile(r"\b(mapping|identifier|ticker|cusip|isin|sedol|permno|code|flag)\b", re.I)
+
+
+def is_junk_field(field_id: str, description: str) -> bool:
+    """Lookup codes and IDs carry no economic signal; anything 'found' on them is noise."""
+    return bool(_JUNK.search(description or "")) or field_id.lower().endswith(("_id", "_code"))
 
 
 def field_priority(coverage: float, alpha_count: int) -> float:
@@ -51,6 +60,10 @@ def refresh(brain: Brain, store: Store, cfg: Config) -> int:
                 "user_count": int(f.get("userCount") or 0),
                 "priority": field_priority(coverage or 0.5, alpha_count),
             })
+            if is_junk_field(f["id"], f.get("description") or ""):
+                store.db.execute("UPDATE fields SET state='done' WHERE id=? AND state IN ('new','exploring')",
+                                 (f["id"],))
+                continue
             n += 1
         store.commit()
         added += n

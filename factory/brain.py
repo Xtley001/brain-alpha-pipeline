@@ -61,8 +61,16 @@ class SimResult:
     returns: float = 0.0
     margin: float = 0.0
     drawdown: float = 0.0
+    long_count: int = 0
+    short_count: int = 0
     checks: List[Dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
+
+    @property
+    def book_balance(self) -> float:
+        """min/max of long vs short names; 1.0 = balanced, 1.0 too when unknown."""
+        lo, hi = sorted((self.long_count, self.short_count))
+        return 1.0 if hi == 0 else lo / hi
 
     @property
     def ok(self) -> bool:
@@ -84,6 +92,8 @@ class SimResult:
             returns=f("returns"),
             margin=f("margin"),
             drawdown=f("drawdown"),
+            long_count=int(s.get("longCount") or 0),
+            short_count=int(s.get("shortCount") or 0),
             checks=list(s.get("checks") or []),
         )
 

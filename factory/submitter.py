@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from .brain import Brain, SimResult, checks_verdict
 from .config import MIN_FITNESS, MIN_SHARPE, Config
 from .notify import Notifier
+from .recipes import is_candidate
 from .store import Store
 
 log = logging.getLogger("factory.submit")
@@ -31,8 +32,7 @@ def harvest(brain: Brain, store: Store, max_items: int = 3000) -> int:
     found = 0
     for a in rows:
         res = SimResult.from_alpha(a)
-        if (res.alpha_id in known or res.sharpe < MIN_SHARPE or res.fitness < MIN_FITNESS
-                or res.failed_checks):
+        if res.alpha_id in known or not is_candidate(res):
             continue
         checks = brain.check(res.alpha_id)
         if not checks:
@@ -89,6 +89,13 @@ def submit(brain: Brain, store: Store, cfg: Config, dry_run: bool = True,
         if done >= quota:
             break
         aid = a["alpha_id"]
+        fresh = brain.get_alpha(aid)
+        if fresh and not is_candidate(SimResult.from_alpha(fresh)):
+            res = SimResult.from_alpha(fresh)
+            detail = f"QUALITY: book {res.long_count}L/{res.short_count}S, S={res.sharpe:.2f} F={res.fitness:.2f}"
+            store.set_alpha_state(aid, "rejected", detail)
+            log.info("SKIP %s: %s", aid, detail)
+            continue
         # Fresh check: correlation vs. everything submitted since it was found.
         checks = brain.check(aid)
         if not checks:
