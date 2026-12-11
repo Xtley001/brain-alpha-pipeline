@@ -239,3 +239,12 @@ def test_submit_dry_run_respects_quota(monkeypatch):
     assert submit(b, st, Config(submits_per_day=2), dry_run=True) == 2 and not b.submitted
     assert submit(b, st, Config(submits_per_day=2), dry_run=False) == 2
     assert len(st.alphas("submitted")) == 2
+
+
+def test_late_sibling_of_won_field_is_not_checked():
+    st = seeded_store()
+    m = Miner(Config(), FakeBrain(), st)
+    st.set_field("strong_f", state="won")
+    r = first_order("strong_f", "ds1", "MATRIX", "Model")[1]
+    late = SimResult(alpha_id="late", sharpe=1.6, fitness=1.2, turnover=0.1)
+    assert m.on_sim(r, "k-late", late) is False

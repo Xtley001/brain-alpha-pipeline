@@ -116,6 +116,8 @@ class Miner:
                  "PASS" if is_candidate(res) else "    ", res.sharpe, res.fitness,
                  res.turnover * 100, sc, r.template, r.expression[:90])
 
+        if f is not None and f["state"] == "won":
+            return False  # a sibling already won this field while this sim was in flight
         if is_candidate(res) and r.field not in self._checking:
             self.stats["candidates"] += 1
             self._checking.add(r.field)
