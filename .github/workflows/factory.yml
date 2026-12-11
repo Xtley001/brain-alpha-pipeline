@@ -52,7 +52,7 @@ jobs:
         run: |
           MODE="${{ github.event.inputs.mode || 'mine' }}"
           case "$MODE" in
-            mine)    python -m factory mine --minutes "${{ github.event.inputs.minutes || '320' }}" --submit ;;
+            mine)    python -m factory mine --minutes "${{ github.event.inputs.minutes || '320' }}" --refresh-catalog --submit ;;
             submit)  if [ "$AUTO_SUBMIT" = "true" ]; then python -m factory submit --live; else python -m factory submit; fi ;;
             *)       python -m factory "$MODE" ;;
           esac
