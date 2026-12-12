@@ -30,9 +30,21 @@ CREATE TABLE IF NOT EXISTS alphas (
     state TEXT,                         -- ready | submitted | rejected
     detail TEXT, created REAL, updated REAL
 );
+CREATE TABLE IF NOT EXISTS pnl (alpha_id TEXT PRIMARY KEY, data TEXT);
+CREATE TABLE IF NOT EXISTS queue (
+    alpha_id TEXT PRIMARY KEY, pos INTEGER,
+    status TEXT,                        -- queued | dup | submitted | rejected
+    quality REAL, sharpe REAL, fitness REAL, turnover REAL, drawdown REAL,
+    category TEXT, max_corr REAL, corr_with TEXT, expr TEXT, settings TEXT,
+    detail TEXT, updated REAL
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX IF NOT EXISTS ix_fields_state ON fields(state, priority);
 CREATE INDEX IF NOT EXISTS ix_alphas_state ON alphas(state);
 """
+
+
+DRY_SIMS, DRY_SCORE = 150, 0.5
 
 
 def sim_key(expr: str, settings: Dict[str, Any]) -> str:
@@ -46,7 +58,7 @@ class Store:
     def __init__(self, path: str):
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=120)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self.db.commit()
@@ -92,10 +104,13 @@ class Store:
                 FROM fields WHERE state='new'
             ) f JOIN datasets d ON d.id = f.dataset
             WHERE d.disabled = 0
+              -- 150+ sims and not one field even half-way to the bar: dry dataset.
+              AND NOT (d.sims >= ? AND COALESCE(
+                  (SELECT MAX(best_score) FROM fields g WHERE g.dataset = d.id), 0) < ?)
             ORDER BY f.rn, COALESCE(d.value_score, 0) DESC, f.priority DESC
             LIMIT ?
             """,
-            (limit,),
+            (DRY_SIMS, DRY_SCORE, limit),
         )
 
     def set_field(self, field_id: str, **cols: Any) -> None:
@@ -143,6 +158,14 @@ class Store:
 
     def alphas(self, state: str) -> List[sqlite3.Row]:
         return self.q("SELECT * FROM alphas WHERE state=? ORDER BY sharpe*fitness DESC", (state,))
+
+    # --------------------------------------------------------------- queue
+    def queued(self) -> List[sqlite3.Row]:
+        return self.q("SELECT * FROM queue WHERE status='queued' ORDER BY pos")
+
+    def set_queue_state(self, alpha_id: str, status: str, detail: str = "") -> None:
+        self.x("UPDATE queue SET status=?, detail=?, updated=? WHERE alpha_id=?",
+               (status, detail, time.time(), alpha_id))
 
     def set_alpha_state(self, alpha_id: str, state: str, detail: str = "") -> None:
         self.x("UPDATE alphas SET state=?, detail=?, updated=? WHERE alpha_id=?",
