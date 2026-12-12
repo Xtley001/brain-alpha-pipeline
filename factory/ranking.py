@@ -285,5 +285,5 @@ def show(store: Store, n: int = 30) -> None:
     print(f"Queue: {len(rows)} uncorrelated ready  |  built {age_hours(store):.1f}h ago  |  {by_cat}")
     for r in rows[:n]:
         print(f"  #{r['pos']:<3} {r['alpha_id']}  Q={r['quality']:.2f} S={r['sharpe']:.2f} F={r['fitness']:.2f} "
-              f"TO={r['turnover']:.2f} DD={r['drawdown']:.3f} maxρ={r['max_corr']:.2f}  [{r['category']}]  "
+              f"TO={r['turnover']:.2f} DD={r['drawdown']:.3f} maxcorr={r['max_corr']:.2f}  [{r['category']}]  "
               f"{r['expr'][:70]}")
