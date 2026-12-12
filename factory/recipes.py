@@ -45,6 +45,10 @@ WRAPS: Dict[str, str] = {
     # Neutralize against size deciles: kills the most common hidden factor,
     # which is what usually trips PROD_CORRELATION.
     "size": 'group_neutralize({e}, bucket(rank(cap), range="0.1,1,0.1"))',
+    # The two shapes behind most v1 winners: both cut turnover, which is the
+    # main thing between a Sharpe-1.3 signal and Fitness > 1.
+    "liquid": "trade_when(volume > adv20 * 0.8, {e}, -1)",            # trade only on active days
+    "extreme": "trade_when(abs(rank({e}) - 0.5) > 0.3, {e}, -1)",     # trade only strong readings
 }
 
 
@@ -137,6 +141,11 @@ def neighbors(r: Recipe, res: SimResult) -> List[Recipe]:
     out += [r.with_(decay=d) for d in decays if d != r.decay]
     out += [r.with_(neutralization=n) for n in NEUTRALIZATIONS if n != r.neutralization]
     if r.wrap == "none":
+        # Turnover-cutting gates first when Fitness is what's missing.
+        gates = [r.with_(wrap="extreme"), r.with_(wrap="liquid")]
+        # (High turnover is handled by decay first, the stronger lever.)
+        fitness_short = res.sharpe >= 1.0 and res.fitness < MIN_FITNESS and res.turnover <= 0.30
+        out = gates + out if fitness_short else out + gates
         out.append(r.with_(wrap="size"))
     if r.universe == "TOP3000" and res.sharpe >= 1.0:
         out.append(r.with_(universe="TOP1000"))

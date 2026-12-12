@@ -281,3 +281,86 @@ def test_junk_fields_detected():
     assert is_junk_field("pv13_reveremap", "Mapping data")
     assert is_junk_field("gvkey_id", "")
     assert not is_junk_field("rel_num_all", "number of the companies whose product overlapped with the instrument")
+
+
+# ----------------------------------------------------------------- ranking
+def _series(vals):
+    return {f"2020-01-{i:03d}": v for i, v in enumerate(vals)}
+
+
+def test_greedy_keeps_better_of_correlated_pair_and_respects_submitted():
+    import random
+    from factory.ranking import Corr, greedy
+    rnd = random.Random(1)
+    base = [rnd.gauss(0, 1) for _ in range(300)]
+    other = [rnd.gauss(0, 1) for _ in range(300)]
+    third = [rnd.gauss(0, 1) for _ in range(300)]
+    corr = Corr({
+        "best": _series(base),
+        "twin": _series([x + rnd.gauss(0, 0.2) for x in base]),   # near-copy of best
+        "indep": _series(other),
+        "subm": _series(third),
+        "like_subm": _series([x + rnd.gauss(0, 0.2) for x in third]),
+    })
+    assert corr("best", "twin") > 0.9 and abs(corr("best", "indep")) < 0.2
+    kept, worst = greedy(["best", "twin", "like_subm", "indep"], ["subm"], corr)
+    assert kept == ["best", "indep"]           # twin loses to the higher-ranked best
+    assert worst["twin"][1] == "best" and worst["like_subm"][1] == "subm"
+
+
+def test_interleave_avoids_same_category_back_to_back():
+    from factory.ranking import interleave
+    rows = [{"category": c} for c in "ooop"]
+    assert [r["category"] for r in interleave(rows)] == ["o", "p", "o", "o"]
+
+
+def test_submit_takes_queue_order_first():
+    st = Store(":memory:")
+    st.add_alpha("MINER", "ready", dataset="d", expr="x", sharpe=3.0, fitness=3.0)
+    for pos, aid in enumerate(["Q1", "Q2"], 1):
+        st.x("INSERT INTO queue(alpha_id,pos,status,sharpe,fitness,expr) VALUES(?,?,?,?,?,?)",
+             (aid, pos, "queued", 1.5, 1.2, "x"))
+
+    class B:
+        submitted = []
+        def check(self, aid): return [{"name": "SELF_CORRELATION", "result": "PASS"}]
+        def submit(self, aid): self.submitted.append(aid); return True, "ACTIVE"
+        def my_alphas(self, *a, **k): return iter([])
+        def get_alpha(self, aid): return {"id": aid, "status": "UNSUBMITTED",
+                                          "is": {"sharpe": 1.5, "fitness": 1.2, "turnover": 0.1,
+                                                 "longCount": 900, "shortCount": 880}}
+
+    b = B()
+    assert submit(b, st, Config(submits_per_day=1), dry_run=False) == 1
+    assert b.submitted == ["Q1"]
+    assert st.q("SELECT status FROM queue WHERE alpha_id='Q1'")[0]["status"] == "submitted"
+
+
+def test_dry_dataset_is_skipped():
+    st = Store(":memory:")
+    for ds, sims in [("dry", 200), ("fresh", 0)]:
+        st.upsert_dataset({"id": ds, "category": "Model", "value_score": 1})
+        st.x("UPDATE datasets SET sims=? WHERE id=?", (sims, ds))
+        st.upsert_field({"id": f"{ds}_f", "dataset": ds, "category": "Model", "type": "MATRIX",
+                         "coverage": 1, "alpha_count": 0, "priority": 1})
+    st.commit()
+    assert [r["id"] for r in st.next_fields(10)] == ["fresh_f"]
+
+
+def test_gates_come_first_when_fitness_is_short():
+    r = first_order("f", "ds", "MATRIX", "Model")[0]
+    res = SimResult(alpha_id="a", sharpe=1.3, fitness=0.8, turnover=0.1)
+    assert [n.wrap for n in neighbors(r, res)[:2]] == ["extreme", "liquid"]
+
+
+def test_clean_drops_superseded_rows_and_keeps_queue():
+    from factory.ranking import clean
+    st = Store(":memory:")
+    st.add_alpha("REJ", "rejected", expr="x")
+    st.add_alpha("DUP", "ready", expr="x")
+    st.add_alpha("KEEP", "ready", expr="x")
+    st.x("INSERT INTO queue(alpha_id,pos,status) VALUES('DUP',NULL,'dup')")
+    st.x("INSERT INTO queue(alpha_id,pos,status) VALUES('KEEP',1,'queued')")
+    clean(st)
+    assert [r["alpha_id"] for r in st.q("SELECT alpha_id FROM alphas")] == ["KEEP"]
+    assert len(st.queued()) == 1

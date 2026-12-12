@@ -77,35 +77,62 @@ def diversified(rows: List) -> List:
     return out
 
 
+def candidates(store: Store) -> List:
+    """Ranked, mutually uncorrelated queue first; then fresh miner finds the
+    queue hasn't seen yet (they get ranked at the next queue build)."""
+    queued = list(store.queued())
+    known = {r["alpha_id"] for r in store.q("SELECT alpha_id FROM queue")}
+    fresh = [a for a in diversified(store.alphas("ready")) if a["alpha_id"] not in known]
+    return queued + fresh
+
+
+def _reject(store: Store, aid: str, detail: str) -> None:
+    store.set_alpha_state(aid, "rejected", detail)
+    store.set_queue_state(aid, "rejected", detail)
+
+
+LOW_QUEUE = 10       # warn when fewer than this many uncorrelated alphas are left
+FAIL_ALERT = 3       # warn after this many candidates fail their final check in a row
+
+
 def submit(brain: Brain, store: Store, cfg: Config, dry_run: bool = True,
            notifier: Notifier | None = None) -> int:
     notifier = notifier or Notifier()
     quota = cfg.submits_per_day - submitted_today(brain)
-    ready = diversified(store.alphas("ready"))
+    ready = candidates(store)
     log.info("Submit: %d ready, quota left today %d%s", len(ready), max(quota, 0),
              " (dry run)" if dry_run else "")
-    done = 0
+    done = streak = 0
     for a in ready:
         if done >= quota:
             break
+        if streak == FAIL_ALERT and not dry_run:
+            notifier.send(f"{FAIL_ALERT} queue candidates in a row failed BRAIN's final check. "
+                          "Queue may be stale: rebuild it (python -m factory queue --rebuild).")
         aid = a["alpha_id"]
         fresh = brain.get_alpha(aid)
+        if fresh and fresh.get("status") not in (None, "UNSUBMITTED"):
+            store.set_queue_state(aid, "submitted", fresh.get("status"))
+            continue  # submitted by hand / elsewhere
         if fresh and not is_candidate(SimResult.from_alpha(fresh)):
             res = SimResult.from_alpha(fresh)
             detail = f"QUALITY: book {res.long_count}L/{res.short_count}S, S={res.sharpe:.2f} F={res.fitness:.2f}"
-            store.set_alpha_state(aid, "rejected", detail)
+            _reject(store, aid, detail)
             log.info("SKIP %s: %s", aid, detail)
             continue
-        # Fresh check: correlation vs. everything submitted since it was found.
+        # Fresh check: correlation vs. everything submitted since it was queued,
+        # and PROD_CORRELATION, which can't be computed locally.
         checks = brain.check(aid)
         if not checks:
             log.info("SKIP %s: check unavailable, will retry next run", aid)
             continue
         passed, failures, pending = checks_verdict(checks)
         if not passed:
-            store.set_alpha_state(aid, "rejected", ",".join(failures or pending))
+            _reject(store, aid, ",".join(failures or pending))
             log.info("SKIP %s: %s", aid, ",".join(failures or pending))
+            streak += 1
             continue
+        streak = 0
         if dry_run:
             log.info("WOULD SUBMIT %s S=%.2f F=%.2f %s", aid, a["sharpe"], a["fitness"], a["expr"])
             done += 1
@@ -114,9 +141,16 @@ def submit(brain: Brain, store: Store, cfg: Config, dry_run: bool = True,
         if ok:
             done += 1
             store.set_alpha_state(aid, "submitted", status)
+            store.set_queue_state(aid, "submitted", status)
             log.info("SUBMITTED %s (%s)", aid, status)
             notifier.send(f"SUBMITTED {aid}  Sharpe {a['sharpe']:.2f}  Fitness {a['fitness']:.2f}\n{a['expr']}")
         else:
-            store.set_alpha_state(aid, "rejected", status)
+            _reject(store, aid, status)
             log.warning("Submit failed %s: %s", aid, status)
+    left = len(store.queued())
+    if not dry_run and left < LOW_QUEUE:
+        notifier.send(f"Submission queue low: {left} uncorrelated alphas left "
+                      f"(~{left // max(cfg.submits_per_day, 1)} days of streak).")
+    if not dry_run and quota > 0 and done == 0 and ready:
+        notifier.send("No alpha submitted today: every candidate failed its final check. Streak at risk.")
     return done

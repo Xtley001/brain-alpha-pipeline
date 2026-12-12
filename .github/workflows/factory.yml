@@ -1,19 +1,25 @@
 name: factory
 
-# One job at a time: BRAIN caps concurrent simulations per account, so a
-# single runner with FACTORY_CONCURRENCY slots is the fastest safe setup.
-# Runs ~5.5h every 6h => near-continuous mining.
+# One job at a time: BRAIN caps concurrent simulations per account (3, measured
+# 2026-12-12), so a second runner adds zero throughput. Each mining run ends by
+# dispatching the next one, so there is no idle gap between runs. The cron is
+# only a fallback that restarts the chain if it ever breaks.
+# Stop the chain: set repo variable FACTORY_CHAIN=false (or cancel a run).
 on:
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "mine | harvest | submit | catalog"
+        description: "mine | queue | stats | harvest | submit | catalog"
         default: "mine"
       minutes:
         description: "Mining minutes"
         default: "320"
+
+permissions:
+  contents: read
+  actions: write   # to dispatch the next run in the chain
 
 concurrency:
   group: factory
@@ -22,7 +28,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 358
     env:
       BRAIN_USERNAME: ${{ secrets.BRAIN_USERNAME }}
       BRAIN_PASSWORD: ${{ secrets.BRAIN_PASSWORD }}
@@ -71,3 +77,9 @@ jobs:
           name: factory-state
           path: state
           retention-days: 14
+
+      - name: Chain next run
+        if: ${{ !cancelled() && (github.event.inputs.mode || 'mine') == 'mine' && vars.FACTORY_CHAIN != 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run factory.yml --ref "${{ github.ref_name }}" -f mode=mine -f minutes=320
