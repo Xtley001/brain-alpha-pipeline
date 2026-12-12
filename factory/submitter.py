@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from .brain import Brain, SimResult, checks_verdict
 from .config import MIN_FITNESS, MIN_SHARPE, Config
-from .notify import Notifier
+from .notify import Notifier, submitted_msg
 from .recipes import is_candidate
 from .store import Store
 
@@ -96,8 +96,10 @@ FAIL_ALERT = 3       # warn after this many candidates fail their final check in
 
 
 def submit(brain: Brain, store: Store, cfg: Config, dry_run: bool = True,
-           notifier: Notifier | None = None) -> int:
+           notifier: Notifier | None = None, picks: List | None = None) -> int:
+    """Submit up to today's quota. `picks` (if given) collects what was (or would be) submitted."""
     notifier = notifier or Notifier()
+    picks = picks if picks is not None else []
     quota = cfg.submits_per_day - submitted_today(brain)
     ready = candidates(store)
     log.info("Submit: %d ready, quota left today %d%s", len(ready), max(quota, 0),
@@ -107,8 +109,9 @@ def submit(brain: Brain, store: Store, cfg: Config, dry_run: bool = True,
         if done >= quota:
             break
         if streak == FAIL_ALERT and not dry_run:
-            notifier.send(f"{FAIL_ALERT} queue candidates in a row failed BRAIN's final check. "
-                          "Queue may be stale: rebuild it (python -m factory queue --rebuild).")
+            notifier.send(f"⚠️ <b>{FAIL_ALERT} candidates in a row failed BRAIN's final check</b>\n"
+                          "The queue may be stale. Still trying the next ones; "
+                          "rebuild with <code>python -m factory queue</code>.")
         aid = a["alpha_id"]
         fresh = brain.get_alpha(aid)
         if fresh and fresh.get("status") not in (None, "UNSUBMITTED"):
@@ -135,6 +138,7 @@ def submit(brain: Brain, store: Store, cfg: Config, dry_run: bool = True,
         streak = 0
         if dry_run:
             log.info("WOULD SUBMIT %s S=%.2f F=%.2f %s", aid, a["sharpe"], a["fitness"], a["expr"])
+            picks.append(dict(a))
             done += 1
             continue
         ok, status = brain.submit(aid)
@@ -143,14 +147,16 @@ def submit(brain: Brain, store: Store, cfg: Config, dry_run: bool = True,
             store.set_alpha_state(aid, "submitted", status)
             store.set_queue_state(aid, "submitted", status)
             log.info("SUBMITTED %s (%s)", aid, status)
-            notifier.send(f"SUBMITTED {aid}  Sharpe {a['sharpe']:.2f}  Fitness {a['fitness']:.2f}\n{a['expr']}")
+            picks.append(dict(a))
+            notifier.send(submitted_msg(dict(a), len(store.queued()), cfg.submits_per_day))
         else:
             _reject(store, aid, status)
             log.warning("Submit failed %s: %s", aid, status)
     left = len(store.queued())
     if not dry_run and left < LOW_QUEUE:
-        notifier.send(f"Submission queue low: {left} uncorrelated alphas left "
-                      f"(~{left // max(cfg.submits_per_day, 1)} days of streak).")
+        notifier.send(f"🟡 <b>Queue low</b>: {left} uncorrelated alphas left "
+                      f"(~{left // max(cfg.submits_per_day, 1)} days of streak). Mine new datasets.")
     if not dry_run and quota > 0 and done == 0 and ready:
-        notifier.send("No alpha submitted today: every candidate failed its final check. Streak at risk.")
+        notifier.send("🚨 <b>Streak at risk</b>: nothing submitted today, every candidate failed "
+                      "its final check. Submit one by hand before midnight ET.")
     return done
