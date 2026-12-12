@@ -364,3 +364,38 @@ def test_clean_drops_superseded_rows_and_keeps_queue():
     clean(st)
     assert [r["alpha_id"] for r in st.q("SELECT alpha_id FROM alphas")] == ["KEEP"]
     assert len(st.queued()) == 1
+
+
+# ------------------------------------------------------------- telegram
+def test_digest_escapes_expressions_and_links_alphas():
+    from factory.notify import run_digest
+    a = dict(alpha_id="Ab12", dataset="option8", sharpe=1.5, fitness=1.2, turnover=0.1,
+             expr="trade_when(volume > adv20, rank(x) < 0.5, -1)")
+    msg = run_digest(stats={"sims": 500, "errors": 1}, seconds=19500, new_ready=[a],
+                     queued=[{"category": "option"}] * 6, per_day=1, picks=[a], live=False,
+                     submitted_today=0, comp={"name": "Nigeria", "rank": 700, "score": 0.3, "days": 1},
+                     prev_rank=732)
+    assert "volume &gt; adv20" in msg and "rank(x) &lt; 0.5" in msg
+    assert 'href="https://platform.worldquantbrain.com/alpha/Ab12"' in msg
+    assert "5h25m" in msg and "(▲32)" in msg and "Would submit today" in msg
+    assert "<b>6</b> uncorrelated / 75" in msg
+
+
+def test_long_expression_is_truncated():
+    from factory.notify import EXPR_MAX, expr_block
+    assert len(expr_block("x" * 2000)) < EXPR_MAX + 20
+
+
+def test_send_falls_back_to_plain_text(monkeypatch):
+    import factory.notify as n
+    sent = []
+
+    class R:
+        def __init__(self, code): self.status_code, self.text = code, ""
+
+    def post(url, json, timeout):
+        sent.append(json)
+        return R(400 if "parse_mode" in json else 200)
+    monkeypatch.setattr(n.requests, "post", post)
+    n.Notifier("t", "c").send("<b>hi</b> a &gt; b")
+    assert len(sent) == 2 and sent[1]["text"] == "hi a > b"

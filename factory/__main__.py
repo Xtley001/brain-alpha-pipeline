@@ -19,11 +19,12 @@ import sys
 from dotenv import load_dotenv
 
 import threading
+import time
 
 from . import ranking
 from .brain import Brain, Settings
 from .config import Config
-from .notify import Notifier
+from .notify import Notifier, run_digest, stats_msg
 from .store import Store
 
 
@@ -66,17 +67,62 @@ def _build_queue(brain: Brain, cfg: Config) -> None:
         logging.getLogger("factory").exception("queue build failed")
 
 
-def cmd_stats(brain: Brain, notifier: Notifier) -> None:
+def competitions(brain: Brain) -> list:
+    """Our leaderboard row per competition, normalised."""
     rows = brain._req("GET", "/users/self/competitions").json().get("results") or []
+    out = []
     for c in rows:
         lb = c.get("leaderboard") or {}
-        line = (f"{c.get('name')}: rank {lb.get('rank')}  score {lb.get('score')}  "
-                f"days {lb.get('daysOfSubmission')}  IS {lb.get('isScore')}  uniq {lb.get('uniquenessScore')}")
-        print(line)
-        notifier.send(line)
+        out.append({"name": c.get("name"), "rank": lb.get("rank"), "score": lb.get("score"),
+                    "days": lb.get("daysOfSubmission"), "is": lb.get("isScore"),
+                    "uniq": lb.get("uniquenessScore")})
+    return out
+
+
+def _prev_ranks(store: Store, comps: list, save: bool = True) -> dict:
+    """Rank at the previous report, per competition; then remember the current one."""
+    prev = {}
+    for c in comps:
+        key = f"rank:{c['name']}"
+        row = store.q("SELECT value FROM meta WHERE key=?", (key,))
+        if row:
+            prev[c["name"]] = int(row[0]["value"])
+        if save and isinstance(c.get("rank"), int):
+            store.x("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(c["rank"])))
+    return prev
+
+
+def cmd_stats(brain: Brain, store: Store, notifier: Notifier) -> None:
+    comps = competitions(brain)
+    for c in comps:
+        print(f"{c['name']}: rank {c['rank']}  score {c['score']}  days {c['days']}  "
+              f"IS {c['is']}  uniq {c['uniq']}")
     div = brain._req("GET", "/users/self/activities/diversity").json().get("alphas") or []
     cats = {d["dataCategory"]["name"]: d["alphaCount"] for d in div if (d.get("dataCategory") or {}).get("name")}
     print("Submitted by category:", cats)
+    notifier.send(stats_msg(comps, _prev_ranks(store, comps), cats))
+
+
+def send_digest(brain: Brain, store: Store, cfg: Config, notifier: Notifier, miner, seconds: float,
+                picks: list, live: bool) -> None:
+    """One Telegram message per mining run. Never fails the run."""
+    log = logging.getLogger("factory")
+    try:
+        comps = []
+        try:
+            comps = [c for c in competitions(brain) if c.get("rank") is not None]
+        except Exception:
+            log.warning("competition stats unavailable for digest")
+        comp = comps[0] if comps else None
+        prev = _prev_ranks(store, comps)
+        from .submitter import submitted_today
+        notifier.send(run_digest(
+            stats=miner.stats, seconds=seconds, new_ready=miner.found,
+            queued=[dict(r) for r in store.queued()], per_day=cfg.submits_per_day,
+            picks=picks, live=live, submitted_today=submitted_today(brain) if live else 0,
+            comp=comp, prev_rank=prev.get(comp["name"]) if comp else None))
+    except Exception:
+        log.exception("digest failed")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,13 +171,17 @@ def main(argv: list[str] | None = None) -> int:
         if ranking.age_hours(store) >= 20:
             qt = threading.Thread(target=_build_queue, args=(brain, cfg), daemon=True)
             qt.start()
-        Miner(cfg, brain, store, notifier).run(args.minutes, args.refresh_catalog)
+        t0 = time.time()
+        miner = Miner(cfg, brain, store, notifier)
+        miner.run(args.minutes, args.refresh_catalog)
         if qt is not None:
             qt.join(timeout=1800)
+        picks: list = []
+        live = args.submit and os.environ.get("AUTO_SUBMIT", "").lower() == "true"
         if args.submit:
             from .submitter import submit
-            submit(brain, store, cfg, dry_run=os.environ.get("AUTO_SUBMIT", "").lower() != "true",
-                   notifier=notifier)
+            submit(brain, store, cfg, dry_run=not live, notifier=notifier, picks=picks)
+        send_digest(brain, store, cfg, notifier, miner, time.time() - t0, picks, live)
     elif args.cmd == "harvest":
         from .submitter import harvest
         harvest(brain, store, args.max)
@@ -140,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
         ranking.show(store, args.show)
         return 0
     elif args.cmd == "stats":
-        cmd_stats(brain, notifier)
+        cmd_stats(brain, store, notifier)
         return 0
     elif args.cmd == "submit":
         from .submitter import submit

@@ -36,6 +36,7 @@ class Miner:
         self._checking: Set[str] = set()      # fields with a check in flight
         self._dead: Set[tuple] = set()        # lineages that hit correlation
         self.stats = {"sims": 0, "errors": 0, "candidates": 0, "ready": 0}
+        self.found: List[Dict[str, Any]] = []  # READY this run, for the end-of-run digest
 
     # ------------------------------------------------------------ scheduling
     def _push_refine(self, recipes: List[Recipe], priority: float) -> None:
@@ -139,8 +140,8 @@ class Miner:
             self.store.set_field(r.field, state="won")
             self.brain.set_properties(res.alpha_id, f"factory_{r.field}_{r.template}", ["factory"])
             log.info("READY %s  S=%.2f F=%.2f  %s", res.alpha_id, res.sharpe, res.fitness, r.expression)
-            self.notify.send(f"READY {res.alpha_id}  Sharpe {res.sharpe:.2f}  Fitness {res.fitness:.2f}\n"
-                             f"{r.dataset}: {r.expression}")
+            self.found.append(dict(alpha_id=res.alpha_id, dataset=r.dataset, expr=r.expression,
+                                   sharpe=res.sharpe, fitness=res.fitness, turnover=res.turnover))
             return
         detail = ",".join(failures or pending) or "no checks returned"
         log.info("CHECK FAIL %s (%s)", res.alpha_id, detail)
